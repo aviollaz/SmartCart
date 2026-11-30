@@ -14,7 +14,8 @@ each store's minimum purchase.
 
 | | |
 |---|---|
-| Chains | Coto, Día, Carrefour, Vea, ChangoMás, Jumbo — the same 85 shelves in each (79 to 85 depending on the chain) |
+| Chains | Coto, Día, Carrefour, Vea, ChangoMás, Jumbo |
+| Catalog | 85 shared shelves; each chain covers 79 to 85 of them (a category a chain mixes with others is left out rather than compared wrong) |
 | Refresh | Nightly, GitHub Actions |
 | Tests | 2,200+ (pytest) |
 | Infra | API on Cloud Run, Postgres + pgvector on Neon, frontend on Vercel — all free tiers |
@@ -60,6 +61,71 @@ flowchart LR
    each store's minimum purchase as a hard constraint. It is only offered when it
    saves a lot against the cheapest complete chain: every extra store is another
    checkout.
+
+## Design decisions
+
+One rule runs through the whole project: **erring expensive only loses a saving; erring
+cheap breaks the promise the app makes.** When in doubt, it quotes higher.
+
+- **The barcode is the identity, and categories are an explicit table.** Products unify
+  by EAN, so they only compare if every chain swept the same aisle. I first tried
+  matching categories by embedding similarity, but true duplicates and merely related
+  categories overlapped (0.798 vs 0.778): no threshold separates them. `src/shelves.py`
+  maps 85 shelves to each chain's own categories by hand, and fresh produce (whose scale
+  codes are invented per chain) is curated the same way.
+- **A replacement is the most similar product, never the cheapest.** Defaulting to the
+  cheapest would flatter the chain that needs the most replacements. A product with no
+  acceptable replacement is priced at the most expensive other chain, so the chain
+  missing the most never comes out cheapest.
+- **Splitting the cart is opt-in.** It is offered only when it saves at least $15.000 or
+  20%: every extra store is another login, checkout and delivery to wait for.
+- **Fail open on delivery.** Only an explicit "we don't deliver there" excludes a chain;
+  a timeout keeps it competing at the estimated cost, and only successful lookups are
+  cached.
+- **Never delete what you didn't see fail.** The nightly sweep prunes products that
+  disappeared, which makes a silently truncated scrape destructive. Every early exit in
+  a page loop raises, an empty sweep never prunes, and deleting over 30% of a scope
+  aborts.
+- **No server-side checkout.** Buying with stored store sessions would need users'
+  passwords, turn a database leak into purchases, and break on captchas and 3DS. The
+  cart link uses the session already in the user's browser.
+- **Free tiers, chosen by measurement.** WSL cron never fired, AWS has no free tier for
+  new accounts and Oracle never delivered capacity, so the sweep runs on GitHub Actions.
+  The API needs ~413 MB, which ruled out Render, Koyeb and Hugging Face Spaces.
+
+## Problems I ran into
+
+- **A card skimmer in the data.** Vea's product descriptions carried
+  `<img onerror="eval(atob(…))">`. Descriptions are now stored as plain text only, and a
+  test pins a defanged copy. The same finding started [skimwatch](https://github.com/aviollaz/skimwatch).
+- **"Success" that wasn't.** A rotated GraphQL hash answers HTTP 200 with errors and no
+  data; read naively, that is an empty last page, and pruning would have deleted the
+  catalog. It now raises, and only retries when every error is a 429/5xx.
+- **10 sequential queries × 100 ms.** With the database in São Paulo and the API in the
+  US, `/optimize` was slow for reasons no code change could fix. Moving Neon to the
+  API's region fixed it.
+- **A 10 GB image.** PyPI's torch wheel ships CUDA: it filled the Actions runner's disk
+  and made the Docker image 10.3 GB. Installing from PyTorch's CPU index brought it to
+  2.78 GB.
+- **Deadlocks between chains.** The six chains save in parallel, and different lock
+  orders deadlocked 3 runs out of 3 in a test. Batches are now sorted before writing.
+- **A discount the user didn't have.** One bank publishes several plans (20/25/30%) under
+  one name. Quoting the top tier promised 30% to people on the 20% plan; now the lowest
+  tier is used.
+
+## Limitations
+
+- **Prices are for CABA.** Chains price per branch (the same yerba costs ~17% less in
+  Córdoba than in CABA), and the catalog is read without a region. Per-address stock
+  isn't checked either.
+- **Data can be a day old.** The sweep takes ~1 h 15 min, and GitHub has delayed
+  scheduled runs by hours.
+- **Coto's shipping is an estimate**: it stopped publishing a tariff in Nov 2026.
+- **Vea shows no product promos** anywhere a scraper can read, so it's quoted without
+  them.
+- **Substitutions stay within a shelf**, so a different cut of meat can replace another.
+- **Fresh produce is hand-curated**, so a re-listed product drops out until someone
+  updates the table.
 
 ## Tech stack
 
