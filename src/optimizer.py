@@ -215,14 +215,13 @@ def optimize_cart(cart_items, user_memberships=None, user_cards=None, min_spend_
     model.Minimize(sum(store_final_costs_cents.values())
                    + sum(margen * x for (i, j), x in compra.items() if j in MANUAL_CHECKOUT_STORES))
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = SOLVER_TIME_LIMIT_SECONDS
-    # Un solo worker con la relajación lineal completa: Cloud Run da 1 CPU, y ahí
-    # el portfolio por defecto reparte el tiempo entre workers que no usan la
-    # relajación y quedaba 3-4% arriba del óptimo al tope; éste llega al óptimo
-    # en un carrito realista de 76 productos (medido con taskset a un núcleo).
-    # Además es determinístico.
-    solver.parameters.num_workers = 1
-    solver.parameters.linearization_level = 2
+    # Por defecto CP-SAT usa un worker por núcleo, y Cloud Run tiene uno: con un
+    # solo worker algunos carritos con descuento bancario no terminaban nunca
+    # (CPU al 99% y memoria creciendo hasta matar la instancia, nov-2026). Ocho
+    # workers resuelven esos mismos carritos en décimas aun compartiendo un
+    # núcleo. El tope de tiempo es la red: pasado, vale la mejor solución hallada.
+    solver.parameters.num_workers = 8
+    solver.parameters.max_time_in_seconds = 10.0
 
     if solver.Solve(model) in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
         assigned_cart = {}

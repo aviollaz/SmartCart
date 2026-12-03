@@ -2,6 +2,7 @@ import { ArrowRight, ChevronDown, ExternalLink } from "lucide-react";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { formatPrice, formatPriceWhole, storeName } from "../../utils/formatters";
 import { COMPARE_SORTS, COMPARE_SORT_LABELS, sortStores } from "../../utils/storeComparisonSort";
+import { FeedbackBanner } from "../common/FeedbackBanner";
 import { ProductChecklist } from "./StoreBreakdownCard";
 
 function formatDay(isoDate) {
@@ -62,13 +63,9 @@ export function StoreComparison({ result, cartItems, onChooseReplacement, onShow
           />
         ))}
       </ul>
-      {sortBy !== COMPARE_SORTS.FIDELITY && stores.some((store) => store.missing > 0) && (
-        <p className="text-xs text-ink-muted">
-          Los súper a los que les falta algo van al final: su precio no incluye lo que no tienen.
-        </p>
-      )}
 
       <SplitOfferBanner offer={result.split_offer} onShow={onShowSplit} loading={splitLoading} />
+      <FeedbackBanner />
     </div>
   );
 }
@@ -90,13 +87,15 @@ function SummaryCell({ label, value, note, valueClass = "text-ink", noteClass = 
 function StoreCompareRow({ store, names, onChooseReplacement }) {
   const name = (uid) => names[uid] || uid;
   const chosen = store.lines.length;
-  const toSwap = store.lines.filter((line) => line.status === "reemplazo");
-  const noSwap = store.lines.filter((line) => line.status === "falta");
+  // Con opciones va a "a cambiar" aunque el usuario haya elegido ninguna, para
+  // que pueda volver a elegir; las notas cuentan por estado.
+  const toSwap = store.lines.filter((line) => line.alternatives);
+  const noSwap = store.lines.filter((line) => line.status === "falta" && !line.alternatives);
   const productLinks = (store.products || []).filter((item) => item.product_url);
 
   const availabilityNote = [
-    toSwap.length > 0 && `${toSwap.length} a cambiar`,
-    noSwap.length > 0 && `${noSwap.length} sin reemplazo`,
+    store.replaced > 0 && `${store.replaced} a cambiar`,
+    store.missing > 0 && `${store.missing} sin reemplazo`,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -112,11 +111,12 @@ function StoreCompareRow({ store, names, onChooseReplacement }) {
             {storeName(store.store_id)}
           </p>
           <div className="grid min-w-0 grid-cols-3 gap-3 sm:flex-1">
-            <SummaryCell label="Hoy" value={store.total != null ? formatPriceWhole(store.total) : "—"} />
+            {/* Lo que le falta ya suma su precio en otro súper: ver PriceBreakdown. */}
+            <SummaryCell label="Hoy" value={store.total != null ? formatPriceWhole(store.comparable_total) : "—"} />
             {/* Entre días sólo cambian los descuentos bancarios. */}
             <SummaryCell
               label="Otro día"
-              value={store.best_day ? formatPriceWhole(store.best_day.total) : "—"}
+              value={store.best_day ? formatPriceWhole(store.best_day.comparable_total) : "—"}
               valueClass={store.best_day ? "text-state-success" : "text-ink-muted"}
               note={store.best_day ? `el ${formatDay(store.best_day.date)}` : "sin promo"}
             />
@@ -125,7 +125,7 @@ function StoreCompareRow({ store, names, onChooseReplacement }) {
               value={`${store.exact}/${chosen}`}
               valueClass={store.exact === chosen ? "text-ink" : "text-state-warning"}
               note={availabilityNote}
-              noteClass={noSwap.length > 0 ? "text-state-warning" : "text-ink-muted"}
+              noteClass={store.missing > 0 ? "text-state-warning" : "text-ink-muted"}
             />
           </div>
           </div>
@@ -136,10 +136,7 @@ function StoreCompareRow({ store, names, onChooseReplacement }) {
           {toSwap.length > 0 && (
             <section>
               <p className="font-semibold text-ink">Productos a cambiar ({toSwap.length})</p>
-              <p className="text-xs text-ink-muted">
-                {storeName(store.store_id)} no los vende: elegimos el más parecido. Podés cambiarlo.
-              </p>
-              <ul className="mt-2 space-y-2">
+              <ul className="mt-2 space-y-3">
                 {toSwap.map((line) => (
                   <SwapLine
                     key={line.unified_id}
@@ -154,11 +151,10 @@ function StoreCompareRow({ store, names, onChooseReplacement }) {
 
           {noSwap.length > 0 && (
             <section>
-              <p className="font-semibold text-state-warning">Sin reemplazo posible ({noSwap.length})</p>
-              <p className="text-xs text-ink-muted">No tiene nada comparable: no están en el precio.</p>
-              <ul className="mt-2 space-y-1">
+              <p className="font-semibold text-state-warning">Sin reemplazo ({noSwap.length})</p>
+              <ul className="mt-2 divide-y divide-line">
                 {noSwap.map((line) => (
-                  <li key={line.unified_id} className="truncate text-ink" title={name(line.unified_id)}>
+                  <li key={line.unified_id} className="truncate py-1.5 text-ink" title={name(line.unified_id)}>
                     {name(line.unified_id)} <span className="text-ink-muted">x{line.quantity}</span>
                   </li>
                 ))}
@@ -193,8 +189,6 @@ function StoreCompareRow({ store, names, onChooseReplacement }) {
               <ProductChecklist storeId={store.store_id} items={productLinks} productName={(item) => name(item.unified_id)} />
             )
           )}
-
-          <p className="text-xs text-ink-muted">El súper confirma el stock final para tu dirección al cerrar la compra.</p>
         </div>
       </details>
     </li>
@@ -224,9 +218,21 @@ function PriceBreakdown({ store }) {
         </div>
       )}
       <div className="flex justify-between border-t border-line pt-1 font-semibold">
-        <dt>Total hoy</dt>
+        <dt>Total en {storeName(store.store_id)}</dt>
         <dd>{formatPrice(store.total)}</dd>
       </div>
+      {store.missing_cost > 0 && (
+        <>
+          <div className="flex justify-between text-state-warning">
+            <dt>Lo que no tiene, en otro súper</dt>
+            <dd>+{formatPrice(store.missing_cost)}</dd>
+          </div>
+          <div className="flex justify-between font-semibold">
+            <dt>Para comparar</dt>
+            <dd>{formatPrice(store.comparable_total)}</dd>
+          </div>
+        </>
+      )}
       {store.best_day && (
         <p className="text-xs text-state-success">
           Comprando el {formatDay(store.best_day.date)} con tu tarjeta: {formatPrice(store.best_day.total)}
@@ -236,31 +242,43 @@ function PriceBreakdown({ store }) {
   );
 }
 
+/** El original arriba con su precio más barato en otro súper, el reemplazo
+ * elegido abajo y la diferencia en color, para comparar de un vistazo. */
 function SwapLine({ line, name, onChoose }) {
+  const diff =
+    line.replacement && line.original_cost != null ? line.replacement.total_cost - line.original_cost : null;
   return (
-    <li>
-      <span className="flex items-center gap-1 truncate text-ink-muted" title={name(line.unified_id)}>
-        {name(line.unified_id)}
-        <ArrowRight size={12} className="shrink-0" />
-      </span>
-      {line.alternatives.length > 1 ? (
+    <li className="rounded-md border border-line bg-surface-muted p-2">
+      <div className="flex items-center justify-between gap-2 text-ink-muted">
+        <span className="flex min-w-0 items-center gap-1" title={name(line.unified_id)}>
+          <span className="truncate">
+            {name(line.unified_id)} x{line.quantity}
+          </span>
+          <ArrowRight size={12} className="shrink-0" />
+        </span>
+        <span className="shrink-0">{line.original_cost != null ? formatPrice(line.original_cost) : ""}</span>
+      </div>
+      <div className="mt-1 flex items-center gap-2">
         <select
-          value={line.replacement.unified_id}
+          value={line.replacement?.unified_id ?? ""}
           onChange={(event) => onChoose(event.target.value)}
-          className="mt-0.5 w-full truncate rounded border border-line bg-surface px-2 py-1 text-sm text-ink"
+          className="min-w-0 flex-1 truncate rounded border border-line bg-surface px-2 py-1 text-sm text-ink"
         >
           {line.alternatives.map((option) => (
             <option key={option.unified_id} value={option.unified_id}>
               {option.name} x{option.quantity} · {formatPrice(option.total_cost)}
             </option>
           ))}
+          <option value="">Ninguno (queda fuera del precio)</option>
         </select>
-      ) : (
-        <p className="truncate text-sm text-ink" title={line.replacement.name}>
-          {line.replacement.name} x{line.replacement.quantity} · {formatPrice(line.replacement.total_cost)}
-          <span className="text-xs text-ink-muted"> · única opción</span>
-        </p>
-      )}
+        <span
+          className={`w-24 shrink-0 text-right text-sm font-semibold ${
+            diff > 0 ? "text-state-warning" : diff < 0 ? "text-state-success" : "text-ink-muted"
+          }`}
+        >
+          {diff != null && `${diff > 0 ? "+" : diff < 0 ? "-" : ""}${formatPrice(Math.abs(diff))}`}
+        </span>
+      </div>
     </li>
   );
 }
