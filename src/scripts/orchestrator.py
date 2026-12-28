@@ -159,6 +159,9 @@ def _classify_store(result: run_scrapers.StoreRunResult, prune: dict | None) -> 
     No LEVANTA, a propósito: hay categorías legítimamente vacías, y hacer fallar
     la tienda le costaría el pruning a todo lo demás por un estante sin stock.
     PARTIAL es el punto justo — no rompe nada y no se puede ignorar.
+
+    Las AGOTADAS (`sold_out_categories`) no entran acá: ahí la tienda confirmó que
+    publica productos y no tiene stock, así que no hay nada que mirar.
     """
     if result.categories_ok == 0:
         return STATUS_FAILED

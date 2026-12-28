@@ -784,9 +784,8 @@ _SHELF_LIST = (
         # Entró tarde: en el segundo tramo Carrefour devolvía 0. Su catálogo
         # público tiene ~27 helados en este nodo, pero el listado filtra los sin
         # stock (`hideUnavailableItems`) y a fin de invierno quedaba 1: es
-        # estacional, no una rama distinta. En invierno esta clave puede volver a
-        # cero y pintar el barrido de PARTIAL por categoría vacía — es la señal
-        # funcionando, no un bug.
+        # estacional, no una rama distinta. Si vuelve a cero, el barrido la
+        # reconoce como agotada (`category_is_sold_out`) y no queda en PARTIAL.
         "helados", "Helados", "Congelados",
         coto=("catv00003247", "catv00003248", "catv00003147", "catv00003183"),
         dia=("congelados/helados-y-postres",),
