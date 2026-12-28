@@ -153,6 +153,7 @@ class CotoScraper:
         page = 1
         all_products = []
         seen_ids = set()
+        recibidos = 0
 
         # La góndola canónica de este id (src/shelves.py) es la categoría con la
         # que se guarda el producto: idéntica en las tres cadenas, que es lo que
@@ -287,6 +288,19 @@ class CotoScraper:
                         f"[COTO] La página {page} de '{category_id}' repite productos "
                         f"ya vistos: la paginación dejó de avanzar."
                     )
+
+                # Pedir una página más sólo para verla vacía era un request de más
+                # por categoría, y otra chance de comerse un 502. Se exigen las dos
+                # señales, total alcanzado Y página incompleta: un total que quede
+                # corto (se mueve mientras se barre) daría por OK una categoría
+                # trunca, y el pruning borraría el resto. Ante la duda, se sigue.
+                total = data["response"].get("total_num_results")
+                recibidos += len(results)
+                if (isinstance(total, int) and recibidos >= total
+                        and len(results) < PAGE_SIZE):
+                    logger.info("[COTO] Se recorrieron los %s productos de %s.",
+                                total, category_id)
+                    break
 
                 time.sleep(random.uniform(1.5, 3.0))
                 page += 1

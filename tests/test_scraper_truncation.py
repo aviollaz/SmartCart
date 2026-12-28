@@ -332,6 +332,61 @@ def test_coto_una_pagina_que_repite_no_es_un_final(monkeypatch):
         scraper.scrape_category("catv_123")
 
 
+def _pagina_coto(skus, total):
+    payload = _respuesta_coto(skus)
+    payload["response"]["total_num_results"] = total
+    return _RespuestaFalsa(200, payload)
+
+
+def test_coto_no_pide_otra_pagina_si_ya_llego_al_total(monkeypatch):
+    """El 16-dic-2026 una noche quedó en rojo por un 502 en la página 2 de una
+    categoría de 23 productos, que entraba entera en la 1."""
+    scraper = CotoScraper()
+    _falsear_coto(monkeypatch, scraper, [_pagina_coto(range(1, 24), total=23)])
+
+    productos = scraper.scrape_category("catv_123")
+
+    assert len(productos) == 23
+
+
+def test_coto_recorre_todas_las_paginas_hasta_el_total(monkeypatch):
+    scraper = CotoScraper()
+    _falsear_coto(monkeypatch, scraper, [
+        _pagina_coto(range(1, 101), total=125),
+        _pagina_coto(range(101, 126), total=125),
+    ])
+
+    productos = scraper.scrape_category("catv_123")
+
+    assert len(productos) == 125
+
+
+def test_coto_con_un_total_menor_al_real_no_corta_en_una_pagina_llena(monkeypatch):
+    # Cortar acá daría por OK una categoría trunca, y la poda borraría el resto.
+    scraper = CotoScraper()
+    _falsear_coto(monkeypatch, scraper, [
+        _pagina_coto(range(1, 101), total=100),
+        _pagina_coto(range(101, 131), total=100),
+    ])
+
+    productos = scraper.scrape_category("catv_123")
+
+    assert len(productos) == 130
+
+
+def test_coto_una_pagina_corta_antes_del_total_no_es_el_final(monkeypatch):
+    scraper = CotoScraper()
+    _falsear_coto(monkeypatch, scraper, [
+        _pagina_coto(range(1, 51), total=125),
+        _pagina_coto(range(51, 101), total=125),
+        _pagina_coto(range(101, 126), total=125),
+    ])
+
+    productos = scraper.scrape_category("catv_123")
+
+    assert len(productos) == 125
+
+
 # ------------------------------------------------- categoría agotada o clave muerta
 
 
