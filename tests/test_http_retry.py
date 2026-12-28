@@ -116,6 +116,8 @@ _OK = _RespuestaGraphQL({"data": {"productSearch": {"products": []}}})
     "Request failed with status code 500",
     "Request failed with status code 504",
     "Request failed with status code 429",
+    # Visto en Día (20-nov-2026) y ChangoMás (24-nov-2026).
+    "timeout of 9000ms exceeded",
 ])
 def test_graphql_5xx_envuelto_en_200_se_reintenta(monkeypatch, mensaje):
     make_request = _secuencia(monkeypatch, [_errores(mensaje), _OK])

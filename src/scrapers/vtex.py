@@ -87,13 +87,15 @@ def clean_description(raw, name) -> str | None:
 
 # El mensaje con que el gateway GraphQL de VTEX envuelve un 5xx (o 429) del
 # servicio de búsqueda que tiene atrás, contestando igual HTTP 200.
-_TRANSIENT_GRAPHQL_ERROR = re.compile(r"status code (429|5\d\d)\b")
+# El timeout propio del gateway viene con otro texto ("timeout of 9000ms exceeded").
+_TRANSIENT_GRAPHQL_ERROR = re.compile(r"status code (429|5\d\d)\b|timeout of \d+ms exceeded")
 
 
 def is_transient_graphql_error(response) -> bool:
     """
     True si la respuesta es un 200 cuyo `errors` describe SÓLO fallas pasajeras
-    del backend de VTEX ("Request failed with status code 500/504").
+    del backend de VTEX ("Request failed with status code 500/504", "timeout of
+    9000ms exceeded").
 
     Es el predicado `is_retryable` de `request_with_retry`. Exige que **todos**
     los errores sean de ese tipo: un PERSISTED_QUERY_NOT_FOUND (hash rotado) no
@@ -387,7 +389,8 @@ class VtexCatalogScraper:
         return f"{self.BASE_URL}/_v/segment/graphql/v1?workspace=master"
 
     @staticmethod
-    def _build_payload(category_query: str, from_idx: int, to_idx: int) -> dict:
+    def _build_payload(category_query: str, from_idx: int, to_idx: int,
+                       hide_unavailable: bool = True) -> dict:
         """
         Arma el body del POST para un tramo de una categoría.
 
@@ -413,7 +416,7 @@ class VtexCatalogScraper:
                 "operator": "and",
                 "fuzzy": "0",
                 "searchState": None,
-                "hideUnavailableItems": True,
+                "hideUnavailableItems": hide_unavailable,
                 "facetsBehavior": "Static",
                 "categoryTreeBehavior": "default",
                 "withFacets": False,
@@ -429,8 +432,9 @@ class VtexCatalogScraper:
             }
         }
 
-    def scrape_category_slice(self, category_query: str, from_idx: int, to_idx: int):
-        payload = self._build_payload(category_query, from_idx, to_idx)
+    def scrape_category_slice(self, category_query: str, from_idx: int, to_idx: int,
+                              hide_unavailable: bool = True):
+        payload = self._build_payload(category_query, from_idx, to_idx, hide_unavailable)
 
         # Un error LEVANTA. Devolver None dejaba al llamador con cero productos,
         # que su regla de "página vacía = fin de categoría" lee como éxito, y el
@@ -473,6 +477,32 @@ class VtexCatalogScraper:
                 parsed_products.append(product)
 
         return parsed_products
+
+    def category_is_sold_out(self, category_query: str) -> bool:
+        """
+        Si una categoría que volvió vacía está AGOTADA, y no muerta.
+
+        El listado sale con `hideUnavailableItems`, así que un estante sin stock y
+        un slug renombrado se ven igual: cero productos. Sin ese filtro se separan
+        (medido en vivo, 28-dic-2026): helados de Carrefour devuelve 435 productos
+        y hongos de ChangoMás 7, todos con `AvailableQuantity: 0`; un slug que no
+        existe devuelve 0.
+
+        Ante la duda es False, que deja la categoría como vacía y la tienda en
+        PARTIAL: si la consulta falla, o si aparece algo CON stock que el listado
+        no trajo, que sería el filtro roto.
+        """
+        try:
+            raw = self.scrape_category_slice(category_query, 0, self.PAGE_SIZE - 1,
+                                             hide_unavailable=False)
+            products = extract_search_payload(raw, self.LABEL).get("products") or []
+        except CategoryScrapeError:
+            return False
+
+        items = [(p.get("items") or [None])[0] for p in products]
+        return bool(items) and all(
+            item is not None and not read_availability(item) for item in items
+        )
 
     def scrape_entire_category(self, category_query: str):
         """

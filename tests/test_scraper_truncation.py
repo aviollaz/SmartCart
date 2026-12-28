@@ -330,3 +330,56 @@ def test_coto_una_pagina_que_repite_no_es_un_final(monkeypatch):
 
     with pytest.raises(CategoryScrapeError, match="paginación"):
         scraper.scrape_category("catv_123")
+
+
+# ------------------------------------------------- categoría agotada o clave muerta
+
+
+def _producto_con_stock(sku, cantidad):
+    producto = _producto_vtex(sku)
+    producto["items"][0]["sellers"][0]["commertialOffer"]["AvailableQuantity"] = cantidad
+    return producto
+
+
+def _tienda_que_contesta(monkeypatch, sin_filtrar):
+    """El listado normal vuelve vacío; sin el filtro de stock, `sin_filtrar`."""
+    scraper = CarrefourScraper()
+
+    def post(url, json):
+        filtra = json["variables"]["hideUnavailableItems"]
+        productos = [] if filtra else sin_filtrar
+        return _FakeResponseVtex({"data": {"productSearch": {
+            "recordsFiltered": len(productos), "products": productos}}})
+
+    monkeypatch.setattr(scraper.client, "post", post)
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+    return scraper
+
+
+def test_categoria_con_todo_sin_stock_se_reconoce_como_agotada(monkeypatch):
+    """Helados de Carrefour, 28-dic-2026: 435 publicados, ninguno con stock."""
+    scraper = _tienda_que_contesta(monkeypatch, [_producto_con_stock(1, 0), _producto_con_stock(2, 0)])
+
+    assert scraper.scrape_entire_category("congelados/helados-y-postres") == []
+    assert scraper.category_is_sold_out("congelados/helados-y-postres") is True
+
+
+def test_clave_muerta_no_se_confunde_con_agotada(monkeypatch):
+    scraper = _tienda_que_contesta(monkeypatch, [])
+
+    assert scraper.category_is_sold_out("almacen/slug-viejo") is False
+
+
+def test_productos_disponibles_que_el_listado_no_trajo_no_son_agotada(monkeypatch):
+    # El listado dice vacío y hay stock: el filtro se rompió, hay que mirarlo.
+    scraper = _tienda_que_contesta(monkeypatch, [_producto_con_stock(1, 0), _producto_con_stock(2, 10000)])
+
+    assert scraper.category_is_sold_out("congelados/helados-y-postres") is False
+
+
+def test_si_la_consulta_de_stock_falla_no_se_da_por_agotada(monkeypatch):
+    scraper = CarrefourScraper()
+    monkeypatch.setattr(scraper.client, "post", lambda url, json: _RespuestaFalsa500())
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+
+    assert scraper.category_is_sold_out("congelados/helados-y-postres") is False

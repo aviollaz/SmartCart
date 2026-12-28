@@ -41,6 +41,17 @@ from src.shelves import STORE_IDS, keys_for_store
 
 logger = logging.getLogger(__name__)
 
+# Cuánto esperar antes de cada vuelta extra sobre las categorías que fallaron.
+# `request_with_retry` ya insiste 3 veces en ~5 s, pero los 502 de Coto duran más
+# que eso: entre el 19-nov y el 17-dic-2026, más de la mitad de las noches perdió de una a
+# cinco categorías, distintas cada vez. La primera vuelta es para ese caso; la
+# segunda, para una tienda caída un rato.
+RETRY_WAITS_S = (60, 900)
+
+# Fallas seguidas a partir de las cuales la caída es de la tienda entera. Sin este
+# corte, el 20-dic-2026 el job de Coto gastó 2 h en timeouts, categoría por categoría.
+OUTAGE_STREAK = 5
+
 
 @dataclass
 class StoreRunResult:
@@ -68,6 +79,9 @@ class StoreRunResult:
     # cuentan aparte porque son la firma de una clave muerta, que es un fallo que
     # no levanta ninguna excepción. Ver `empty_categories` abajo.
     empty_categories: set = field(default_factory=set)
+    # Las que tampoco trajeron nada pero la tienda sí publica productos ahí, todos
+    # sin stock (helados de Carrefour, 28-dic-2026). No degradan el barrido.
+    sold_out_categories: set = field(default_factory=set)
     errors: list = field(default_factory=list)
 
     @property
@@ -118,6 +132,7 @@ def _run_store(
     categories: Iterable[str],
     scrape: Callable[[str], list],
     pause: float,
+    is_sold_out: Callable[[str], bool] | None = None,
 ) -> StoreRunResult:
     """
     Recorre las categorías de una tienda y devuelve qué pasó con cada una.
@@ -129,6 +144,10 @@ def _run_store(
     que contamine la decisión de borrar, que es el punto, ya no obliga a apagar el
     pruning de la tienda entera.
 
+    Las que fallan se reintentan al final, hasta `len(RETRY_WAITS_S)` vueltas más.
+    `is_sold_out` contesta si una categoría vacía está agotada; sin él (Coto), toda
+    categoría vacía es sospechosa.
+
     El set de SKUs se arma acá y no dentro de `save_store_products` porque sólo
     tiene sentido junto al alcance que lo acompaña: es el universo de lo que las
     categorías de `ok_categories` ofrecen hoy.
@@ -136,15 +155,59 @@ def _run_store(
     categories = list(categories)
     result = StoreRunResult(store=store, store_id=store_id, categories_total=len(categories))
 
-    for category in categories:
+    pending = categories
+    failures: dict[str, str] = {}
+    for wait in (0, *RETRY_WAITS_S):
+        if not pending:
+            break
+        if wait:
+            logger.warning("[%s] %d categoría(s) sin barrer: se reintentan en %d s.",
+                           label, len(pending), wait)
+            time.sleep(wait)
+        failures = _sweep_round(db, result, label, pending, scrape, pause, is_sold_out)
+        pending = list(failures)
+
+    # Recién acá una categoría es fallida: antes tuvo sus vueltas para volver.
+    result.categories_failed = len(failures)
+    result.errors = list(failures.values())
+    return result
+
+
+def _sweep_round(
+    db: SmartCartDB,
+    result: StoreRunResult,
+    label: str,
+    categories: list[str],
+    scrape: Callable[[str], list],
+    pause: float,
+    is_sold_out: Callable[[str], bool] | None,
+) -> dict[str, str]:
+    """
+    Una vuelta sobre `categories`. Acumula en `result` las que cerraron bien y
+    devuelve `{categoría: error}` con las que no.
+
+    Tras OUTAGE_STREAK fallas seguidas corta: la caída es de la tienda, no de una
+    categoría, y seguir pidiendo sólo suma timeouts. Las que no llegó a intentar
+    vuelven también como fallidas, para que la próxima vuelta las tome.
+    """
+    failures: dict[str, str] = {}
+    streak = 0
+
+    for index, category in enumerate(categories):
         logger.info("[%s] categoría '%s'", label, category)
         try:
             products = scrape(category)
 
             if products:
-                saved = db.save_store_products(products, store_id)
+                saved = db.save_store_products(products, result.store_id)
                 result.items_scraped += saved
                 result.seen_skus.update(p["store_sku"] for p in products if p.get("store_sku"))
+            elif is_sold_out is not None and is_sold_out(category):
+                # La tienda publica productos acá y hoy no tiene ninguno en stock:
+                # la clave está viva y no hay nada que arreglar.
+                result.sold_out_categories.add(category)
+                logger.info("[%s] categoría '%s' agotada: publica productos, ninguno con stock.",
+                            label, category)
             else:
                 # No es un error: la categoría contestó bien y está vacía. Pero
                 # es TAMBIÉN lo que se ve cuando la tienda renombró el slug y la
@@ -157,17 +220,28 @@ def _run_store(
 
             result.categories_ok += 1
             result.ok_categories.add(category)
+            streak = 0
         except Exception as exc:
             # Un 500 de la tienda, un hash de persisted query rotado o Postgres
             # caído a mitad del barrido. Ninguno de los tres justifica perder las
             # categorías que ya entraron.
-            result.categories_failed += 1
-            result.errors.append(f"{category}: {type(exc).__name__}: {exc}")
+            failures[category] = f"{category}: {type(exc).__name__}: {exc}"
+            streak += 1
             logger.exception("[%s] falló la categoría '%s'.", label, category)
 
         time.sleep(pause)
 
-    return result
+        if streak == OUTAGE_STREAK:
+            untried = categories[index + 1:]
+            failures.update({
+                c: f"{c}: sin intentar, la tienda no responde" for c in untried
+            })
+            logger.error("[%s] %d fallas seguidas: la tienda no responde, se corta la "
+                         "vuelta con %d categoría(s) sin intentar.",
+                         label, streak, len(untried))
+            break
+
+    return failures
 
 
 def run_coto(db: SmartCartDB) -> StoreRunResult:
@@ -181,8 +255,10 @@ def run_coto(db: SmartCartDB) -> StoreRunResult:
 def _vtex_runner(scraper_cls) -> Callable[[SmartCartDB], StoreRunResult]:
     def run(db: SmartCartDB) -> StoreRunResult:
         key = scraper_cls.STORE_KEY
+        scraper = scraper_cls()
         return _run_store(db, key, STORE_IDS[key], scraper_cls.LABEL, keys_for_store(key),
-                          scraper_cls().scrape_entire_category, 3.5)
+                          scraper.scrape_entire_category, 3.5,
+                          is_sold_out=scraper.category_is_sold_out)
     return run
 
 

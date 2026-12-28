@@ -77,9 +77,13 @@ SELECT run_id, supermercado, status, items_scraped, duration_seconds, start_time
 | estado | significa |
 |---|---|
 | `SUCCESS` | todas las categorías OK y poda hecha |
-| `PARTIAL` | alguna categoría falló o volvió vacía, o se abortó la poda: **mirarlo** |
+| `PARTIAL` | alguna categoría falló en las tres vueltas o volvió vacía sin estar agotada, o se abortó la poda: **mirarlo** |
 | `FAILED` | ninguna categoría OK |
 | `RUNNING` sin cerrar | el proceso murió (timeout, OOM) |
+
+Las categorías que fallan se reintentan al final del barrido (al minuto y a los
+15 min). Si la tienda acumula 5 fallas seguidas se da por caída y se corta la
+vuelta: un `FAILED` de ~20 min con "la tienda no responde" es eso, no un bug.
 
 `ops/probe_endpoints.py` (lo corre `probe.yml`) verifica que los endpoints de
 los súper respondan desde donde corre el barrido. Exige content-type JSON y la
